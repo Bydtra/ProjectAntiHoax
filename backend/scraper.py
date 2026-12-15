@@ -1,0 +1,332 @@
+import asyncio
+import io
+import json
+import os
+import platform
+import re
+import shutil
+import tempfile
+from pathlib import Path
+from typing import Optional
+from urllib.parse import quote_plus, urlparse
+
+import httpx
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from PIL import Image
+
+BASE_DIR = Path(__file__).resolve().parent
+BIN_NAME = "obscura.exe" if platform.system() == "Windows" else "obscura"
+OBSCURA_BIN = str(BASE_DIR / "bin" / BIN_NAME)
+HERMES_BIN = os.getenv("HERMES_BIN") or shutil.which("hermes") or "/home/boyke/.local/bin/hermes"
+
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept": "text/plain, text/markdown, text/html;q=0.9, */*;q=0.8",
+}
+
+STOPWORDS = {
+    "dari", "yang", "untuk", "dengan", "pada", "tahun",
+    "akhir", "dan", "ini", "itu", "hoaks", "salah",
+}
+ASSET_EXT = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".css", ".js", ".pdf", ".ico")
+
+app = FastAPI(title="ProjectAntiHoax API")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+scrape_lock = asyncio.Semaphore(1)
+
+
+# Fungsi scraper Komdigi dan TurnBackHoax
+
+def ekstrak_kata_kunci(keyword: str) -> list[str]:
+    kata = re.findall(r"[a-zA-Z0-9]{3,}", keyword.lower())
+    inti = [k for k in kata if k not in STOPWORDS]
+    return inti if inti else kata
+
+
+def judul_dari_url(url: str) -> str:
+    path = urlparse(url).path.rstrip("/")
+    slug = path.split("/")[-1]
+    slug = re.sub(r"^\d+-", "", slug)
+    return slug.replace("-", " ").title()
+
+
+def bersihkan_teks(teks: str) -> str:
+    if "Markdown Content:" in teks:
+        teks = teks.split("Markdown Content:", 1)[1]
+
+    baris_bersih = []
+    for line in teks.splitlines():
+        s = line.strip()
+        if not s or s.startswith("![Image") or s.startswith("[![Image") or s.startswith("[](http"):
+            continue
+        if s.count("](http") >= 2 and len(re.sub(r"\[([^\]]+)\]\([^\)]+\)", r"\1", s)) < 80:
+            continue
+        s = re.sub(r"\[([^\]]+)\]\([^\)]+\)", r"\1", s)
+        if len(s) < 35 and not s.startswith("#"):
+            continue
+        baris_bersih.append(s)
+
+    return "\n".join(baris_bersih)[:3500]
+
+
+async def fetch_via_jina(target_url: str, timeout: int = 20) -> str:
+    jina_url = f"https://r.jina.ai/{target_url}"
+    try:
+        async with httpx.AsyncClient(headers=HEADERS, timeout=timeout, follow_redirects=True) as client:
+            resp = await client.get(jina_url)
+            if resp.status_code == 200:
+                return resp.text
+    except Exception as e:
+        print(f"[WARN] Jina error untuk {target_url}: {e}")
+    return ""
+
+
+async def fetch_via_obscura(target_url: str, dump_mode: str = "text", timeout: int = 15) -> str:
+    if not os.path.exists(OBSCURA_BIN):
+        return ""
+
+    proc = await asyncio.create_subprocess_exec(
+        OBSCURA_BIN,
+        "fetch",
+        target_url,
+        "--wait-until",
+        "networkidle0",
+        "--dump",
+        dump_mode,
+        "--timeout",
+        str(timeout),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    stdout, _ = await proc.communicate()
+    if proc.returncode != 0:
+        return ""
+
+    teks = stdout.decode("utf-8", errors="ignore").strip()
+    if "This page couldn’t load" in teks or "This page couldn't load" in teks:
+        return ""
+    return teks
+
+
+def ekstrak_artikel_dari_markdown(md_text: str, domain_filter: str, kata_kunci: list[str]) -> list[dict]:
+    hasil = []
+    seen = set()
+
+    for match in re.finditer(r"https?://[^\s\)\"'>\]]+", md_text):
+        url = match.group(0).rstrip(".,;:")
+        url_lower = url.lower()
+
+        if domain_filter not in url_lower or url in seen:
+            continue
+        if url_lower.endswith(ASSET_EXT):
+            continue
+        if domain_filter == "komdigi.go.id" and "/berita/berita-hoaks/detail/" not in url_lower:
+            continue
+        if domain_filter == "turnbackhoax.id" and "/articles/" not in url_lower:
+            continue
+
+        slug_lower = urlparse(url_lower).path
+        skor = sum(1 for k in kata_kunci if k in slug_lower)
+
+        if skor >= 1:
+            seen.add(url)
+            hasil.append({
+                "judul": judul_dari_url(url),
+                "url": url,
+                "skor": skor,
+            })
+
+    hasil.sort(key=lambda x: x["skor"], reverse=True)
+    return hasil
+
+
+async def cari_komdigi(keyword: str, max_results: int = 2) -> list[dict]:
+    kata_kunci = ekstrak_kata_kunci(keyword)
+    md = await fetch_via_jina("https://www.komdigi.go.id/berita/berita-hoaks")
+    if not md:
+        return []
+    return ekstrak_artikel_dari_markdown(md, "komdigi.go.id", kata_kunci)[:max_results]
+
+
+async def cari_turnbackhoax(keyword: str, max_results: int = 2) -> list[dict]:
+    kata_kunci = ekstrak_kata_kunci(keyword)
+    query_singkat = " ".join(kata_kunci[:3])
+    search_url = f"https://turnbackhoax.id/?s={quote_plus(query_singkat)}"
+    md = await fetch_via_jina(search_url)
+    if not md:
+        return []
+    return ekstrak_artikel_dari_markdown(md, "turnbackhoax.id", kata_kunci)[:max_results]
+
+
+async def ambil_konten_artikel(url: str) -> str:
+    teks = await fetch_via_obscura(url, dump_mode="text")
+    if len(teks) >= 200:
+        return bersihkan_teks(teks)
+
+    md = await fetch_via_jina(url)
+    return bersihkan_teks(md)
+
+
+async def cek_klaim_web(keyword: str) -> list[dict]:
+    hasil_komdigi, hasil_tbh = await asyncio.gather(
+        cari_komdigi(keyword, max_results=2),
+        cari_turnbackhoax(keyword, max_results=2),
+    )
+
+    daftar_url = hasil_komdigi + hasil_tbh
+    hasil_lengkap = []
+
+    for item in daftar_url:
+        konten = await ambil_konten_artikel(item["url"])
+        if konten:
+            hasil_lengkap.append({
+                "judul": item["judul"],
+                "url": item["url"],
+                "konten": konten,
+            })
+
+    return hasil_lengkap
+
+
+# Fungsi integrasi Hermes CLI untuk analisis gambar dan verifikasi fakta
+
+def simpan_gambar_terkompresi(file_bytes: bytes, max_width: int = 1024) -> str:
+    img = Image.open(io.BytesIO(file_bytes)).convert("RGB")
+    if img.width > max_width:
+        ratio = max_width / float(img.width)
+        img = img.resize((max_width, int(img.height * ratio)), Image.Resampling.LANCZOS)
+
+    tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".jpg")
+    img.save(tmp, format="JPEG", quality=80, optimize=True)
+    tmp.close()
+    return tmp.name
+
+
+def parse_json_aman(raw_text: str) -> Optional[dict]:
+    bersih = re.sub(r"\x1b\[[0-9;]*m", "", raw_text).strip()
+    match = re.search(r"\{.*\}", bersih, re.DOTALL)
+    if not match:
+        return None
+    try:
+        return json.loads(match.group(0))
+    except json.JSONDecodeError:
+        return None
+
+
+async def tanya_hermes(prompt: str, image_path: Optional[str] = None) -> str:
+    if not os.path.exists(HERMES_BIN):
+        raise HTTPException(
+            status_code=503,
+            detail=f"Hermes CLI tidak ditemukan di {HERMES_BIN}. Jalankan endpoint ini di VPS.",
+        )
+
+    cmd = [HERMES_BIN, "chat", "-q", prompt]
+    if image_path:
+        cmd.extend(["--image", image_path])
+
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    stdout, stderr = await proc.communicate()
+
+    if proc.returncode != 0:
+        err = stderr.decode("utf-8", errors="ignore").strip()
+        raise HTTPException(status_code=500, detail=f"Hermes error: {err}")
+
+    return stdout.decode("utf-8", errors="ignore").strip()
+
+
+async def ekstrak_klaim_dan_keyword(teks: Optional[str], image_path: Optional[str]) -> dict:
+    prompt = (
+        "Analisis teks atau gambar berita/pesan ini. Kembalikan HANYA JSON valid tanpa teks lain:\n"
+        '{"klaim": "ringkasan 1 kalimat klaim utama", "keyword": "2 sampai 4 kata kunci inti pencarian"}\n'
+        f"Teks input: {teks or '(lihat gambar terlampir)'}"
+    )
+    raw = await tanya_hermes(prompt, image_path=image_path)
+    parsed = parse_json_aman(raw)
+    if parsed:
+        return parsed
+    return {"klaim": teks or "Klaim dari gambar", "keyword": (teks or raw)[:60]}
+
+
+async def verifikasi_fakta(klaim: str, artikel_rujukan: list[dict]) -> dict:
+    konteks_sumber = "\n\n".join(
+        f"Judul: {a['judul']}\nURL: {a['url']}\nIsi:\n{a['konten'][:1800]}"
+        for a in artikel_rujukan
+    ) or "Tidak ditemukan artikel klarifikasi yang cocok di database Komdigi/TurnBackHoax."
+
+    prompt = (
+        f"Klaim yang dicek: {klaim}\n\n"
+        f"Referensi Cek Fakta:\n{konteks_sumber}\n\n"
+        "Berdasarkan referensi di atas, kembalikan HANYA JSON valid tanpa teks lain:\n"
+        '{"status": "HOAKS | FAKTA | BELUM TERVERIFIKASI", '
+        '"penjelasan": "penjelasan singkat, objektif, dan jelas dalam 2-4 kalimat", '
+        '"sumber_valid": ["url1", "url2"]}'
+    )
+    raw = await tanya_hermes(prompt)
+    parsed = parse_json_aman(raw)
+    if parsed:
+        return parsed
+    return {
+        "status": "BELUM TERVERIFIKASI",
+        "penjelasan": re.sub(r"\x1b\[[0-9;]*m", "", raw)[:600],
+        "sumber_valid": [a["url"] for a in artikel_rujukan],
+    }
+
+
+# Endpoint API FastAPI
+
+@app.get("/api/health")
+async def health_check():
+    return {
+        "status": "ok",
+        "obscura_ready": os.path.exists(OBSCURA_BIN),
+        "hermes_ready": os.path.exists(HERMES_BIN),
+    }
+
+
+@app.post("/api/cek-hoaks")
+async def cek_hoaks(
+    teks: Optional[str] = Form(None),
+    gambar: Optional[UploadFile] = File(None),
+):
+    if not teks and not gambar:
+        raise HTTPException(status_code=400, detail="Masukkan teks berita atau unggah gambar.")
+
+    async with scrape_lock:
+        tmp_img_path = None
+        try:
+            if gambar:
+                raw_bytes = await gambar.read()
+                tmp_img_path = await asyncio.to_thread(simpan_gambar_terkompresi, raw_bytes)
+
+            ekstraksi = await ekstrak_klaim_dan_keyword(teks, tmp_img_path)
+            keyword = ekstraksi.get("keyword", teks or "")
+            klaim = ekstraksi.get("klaim", teks or "")
+
+            artikel = await cek_klaim_web(keyword)
+            hasil = await verifikasi_fakta(klaim, artikel)
+
+            return {
+                "klaim": klaim,
+                "keyword": keyword,
+                "status": hasil.get("status", "BELUM TERVERIFIKASI"),
+                "penjelasan": hasil.get("penjelasan", ""),
+                "referensi": [
+                    {"judul": a["judul"], "url": a["url"]} for a in artikel
+                ],
+            }
+        finally:
+            if tmp_img_path and os.path.exists(tmp_img_path):
+                os.remove(tmp_img_path)

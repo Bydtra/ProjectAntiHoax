@@ -69,7 +69,11 @@ export function VerdictHeader({ analysis }: VerdictHeaderProps) {
     >
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-3">
-          <VerdictBadge verdict={analysis.verdict} className="px-3 py-1 text-xs" />
+          <VerdictBadge
+            verdict={analysis.verdict}
+            label={analysis.verdict_label}
+            className="px-3 py-1 text-xs"
+          />
           {timestamp && (
             <span className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
               <Calendar className="size-3.5" aria-hidden="true" />

@@ -215,13 +215,13 @@ function generateMockId(): string {
 }
 
 export async function createMockAnalysis(
-  file: File,
+  file?: File,
 ): Promise<CreateAnalysisResponse> {
   await wait(650);
 
   const id = generateMockId();
   const createdAt = new Date().toISOString();
-  const previewUrl = URL.createObjectURL(file);
+  const previewUrl = file ? URL.createObjectURL(file) : null;
 
   const record: Analysis = {
     id,
@@ -230,10 +230,12 @@ export async function createMockAnalysis(
     verdict: null,
     summary: null,
     explanation: null,
-    image: {
-      preview_url: previewUrl,
-      mime_type: file.type || "image/png",
-    },
+    image: file
+      ? {
+          preview_url: previewUrl,
+          mime_type: file.type || "image/png",
+        }
+      : null,
     claims: [],
     sources: [],
     created_at: createdAt,

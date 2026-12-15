@@ -35,6 +35,10 @@ export interface Analysis {
   verdict?: Verdict | null;
   summary?: string | null;
   explanation?: string | null;
+  /** Kata kunci pencarian yang dideteksi backend (opsional). */
+  keyword?: string | null;
+  /** Label status asli dari backend, mis. "HOAKS", "FAKTA", "BELUM TERVERIFIKASI". */
+  verdict_label?: string | null;
   supporting_evidence?: string[] | null;
   contradicting_evidence?: string[] | null;
   limitations_note?: string | null;

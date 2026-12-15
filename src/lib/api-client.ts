@@ -24,6 +24,11 @@ export class ApiClientError extends Error {
 
 export interface ApiFetchOptions extends RequestInit {
   timeoutMs?: number;
+  /**
+   * Tampilkan pesan `detail` dari server walau status >= 500 (tetap disaring dari
+   * jejak stack/SQL). Dipakai untuk endpoint yang pesan error-nya memang ditujukan ke pengguna.
+   */
+  exposeServerDetail?: boolean;
 }
 
 function parseRetryAfter(headerValue: string | null): number | undefined {
@@ -73,8 +78,9 @@ function sanitizeApiMessage(
   candidate: unknown,
   fallback: string,
   status: number,
+  allowServerError = false,
 ): string {
-  if (status >= 500 || typeof candidate !== "string") {
+  if ((status >= 500 && !allowServerError) || typeof candidate !== "string") {
     return fallback;
   }
   const trimmed = candidate.trim();
@@ -86,6 +92,22 @@ function sanitizeApiMessage(
     return fallback;
   }
   return trimmed;
+}
+
+/** FastAPI mengirim `detail` berupa string, atau array objek `{ msg }` untuk error validasi (422). */
+function extractDetailMessage(detail: unknown): string | undefined {
+  if (typeof detail === "string") return detail;
+  if (Array.isArray(detail)) {
+    const messages = detail
+      .map((item) =>
+        item && typeof item === "object" && "msg" in item
+          ? String((item as { msg: unknown }).msg)
+          : null,
+      )
+      .filter((msg): msg is string => Boolean(msg));
+    return messages.length > 0 ? messages.join("; ") : undefined;
+  }
+  return undefined;
 }
 
 export async function apiFetch<T>(
@@ -100,8 +122,12 @@ export async function apiFetch<T>(
     );
   }
 
-  const { timeoutMs = DEFAULT_TIMEOUT_MS, signal: externalSignal, ...init } =
-    options;
+  const {
+    timeoutMs = DEFAULT_TIMEOUT_MS,
+    exposeServerDetail = false,
+    signal: externalSignal,
+    ...init
+  } = options;
   const normalizedPath = path.startsWith("/") ? path : `/${path}`;
   const url = `${env.apiBaseUrl}${normalizedPath}`;
 
@@ -176,10 +202,17 @@ export async function apiFetch<T>(
     try {
       const data = (await response.json()) as Partial<ApiErrorResponse> & {
         message?: string;
+        detail?: unknown;
       };
       if (data.error?.code) errorCode = data.error.code;
-      const rawMsg = data.error?.message ?? data.message;
-      errorMessage = sanitizeApiMessage(rawMsg, fallbackMessage, response.status);
+      const rawMsg =
+        data.error?.message ?? data.message ?? extractDetailMessage(data.detail);
+      errorMessage = sanitizeApiMessage(
+        rawMsg,
+        fallbackMessage,
+        response.status,
+        exposeServerDetail,
+      );
     } catch {
       // Keep safe fallback message
     }

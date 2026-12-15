@@ -254,7 +254,7 @@ export function ResultPage() {
             <div className="grid items-start gap-6 lg:grid-cols-[minmax(0,1fr)_20rem]">
               {/* Main Evidence Column */}
               <div className="space-y-6">
-                <ClaimSection claims={data.claims ?? []} />
+                <ClaimSection claims={data.claims ?? []} keyword={data.keyword} />
                 <ExplanationSection analysis={data} />
                 <SourceList sources={data.sources ?? []} />
 

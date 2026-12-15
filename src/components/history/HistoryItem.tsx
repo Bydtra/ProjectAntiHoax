@@ -38,7 +38,12 @@ function getAnalysisHeadline(analysis: Analysis): string {
 
 function renderStatusBadge(analysis: Analysis) {
   if (analysis.status === "completed") {
-    return <VerdictBadge verdict={analysis.verdict} />;
+    return (
+      <VerdictBadge
+        verdict={analysis.verdict}
+        label={analysis.verdict_label}
+      />
+    );
   }
 
   if (analysis.status === "failed") {

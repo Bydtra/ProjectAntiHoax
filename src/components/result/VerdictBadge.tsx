@@ -11,6 +11,8 @@ import type { Verdict } from "@/features/analyses/types/analysis.types";
 
 export interface VerdictBadgeProps {
   verdict?: Verdict | string | null;
+  /** Label tampilan khusus (mis. "HOAKS" dari backend); default memakai label verdict. */
+  label?: string | null;
   className?: string;
 }
 
@@ -29,13 +31,13 @@ function VerdictIcon({ verdictKey }: { verdictKey: Verdict }) {
   }
 }
 
-export function VerdictBadge({ verdict, className }: VerdictBadgeProps) {
+export function VerdictBadge({ verdict, label, className }: VerdictBadgeProps) {
   const meta = getVerdictMeta(verdict);
 
   return (
     <Badge variant={meta.badgeVariant} className={className}>
       <VerdictIcon verdictKey={meta.key} />
-      {meta.label}
+      {label || meta.label}
     </Badge>
   );
 }

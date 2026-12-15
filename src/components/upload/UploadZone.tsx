@@ -14,6 +14,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { FileValidationMessage } from "@/components/upload/FileValidationMessage";
 import { ImagePreview } from "@/components/upload/ImagePreview";
+import type { CreateAnalysisInput } from "@/features/analyses/api/analyses.api";
 import { useCreateAnalysis } from "@/features/analyses/hooks/useCreateAnalysis";
 import {
   UPLOAD_CONSTRAINTS,
@@ -40,6 +41,7 @@ export interface UploadZoneProps {
 
 export function UploadZone({ id, headingId, className }: UploadZoneProps) {
   const inputId = useId();
+  const textId = useId();
   const constraintsId = useId();
   const errorId = useId();
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -54,7 +56,7 @@ export function UploadZone({ id, headingId, className }: UploadZoneProps) {
     AcceptedImageMimeType | undefined
   >(undefined);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-
+  const [text, setText] = useState("");
   const createAnalysisMutation = useCreateAnalysis();
 
   const revokeCurrentPreview = useCallback(() => {
@@ -201,8 +203,11 @@ export function UploadZone({ id, headingId, className }: UploadZoneProps) {
     event.preventDefault();
     if (panelState === "uploading") return;
 
-    if (!selectedFile) {
-      setErrorMessage("Pilih atau seret gambar terlebih dahulu sebelum memulai pemeriksaan.");
+    const trimmedText = text.trim();
+    if (!selectedFile && !trimmedText) {
+      setErrorMessage(
+        "Tulis teks berita atau pilih gambar terlebih dahulu sebelum memulai pemeriksaan.",
+      );
       setPanelState("invalid");
       fileInputRef.current?.focus();
       return;
@@ -211,19 +216,23 @@ export function UploadZone({ id, headingId, className }: UploadZoneProps) {
     setErrorMessage(null);
     setPanelState("uploading");
 
+    // Hanya sertakan field yang terisi (teks kosong / tanpa file tidak dikirim).
+    const payload: CreateAnalysisInput = {
+      ...(selectedFile ? { image: selectedFile } : {}),
+      ...(trimmedText ? { text: trimmedText } : {}),
+      language: "id",
+    };
+
     try {
-      const response = await createAnalysisMutation.mutateAsync({
-        image: selectedFile,
-        language: "id",
-      });
+      const response = await createAnalysisMutation.mutateAsync(payload);
       navigate(`/analysis/${response.id}`);
     } catch (error) {
       const message =
         error instanceof ApiClientError
           ? error.message
-          : "Gagal mengirim gambar untuk pemeriksaan. Silakan coba lagi.";
+          : "Gagal mengirim data untuk pemeriksaan. Silakan coba lagi.";
       setErrorMessage(message);
-      setPanelState("selected");
+      setPanelState(selectedFile ? "selected" : "empty");
     }
   };
 
@@ -255,7 +264,7 @@ export function UploadZone({ id, headingId, className }: UploadZoneProps) {
       <input
         ref={fileInputRef}
         id={inputId}
-        name="image"
+        name="gambar"
         type="file"
         accept={UPLOAD_CONSTRAINTS.acceptAttribute}
         disabled={isUploading}
@@ -282,6 +291,36 @@ export function UploadZone({ id, headingId, className }: UploadZoneProps) {
               Mode simulasi (mock API)
             </Badge>
           )}
+        </div>
+
+        {/* Teks berita (field `teks`, opsional) */}
+        <div className="space-y-2">
+          <label
+            htmlFor={textId}
+            className="text-sm font-semibold text-foreground"
+          >
+            Teks berita atau pesan{" "}
+            <span className="font-normal text-muted-foreground">
+              (opsional jika Anda mengunggah gambar)
+            </span>
+          </label>
+          <textarea
+            id={textId}
+            name="teks"
+            rows={4}
+            maxLength={5000}
+            value={text}
+            disabled={isUploading}
+            onChange={(event) => setText(event.target.value)}
+            placeholder="Tempel teks berita, pesan berantai, atau klaim yang ingin diperiksa..."
+            className={cn(
+              "flex min-h-24 w-full resize-y rounded-md border border-input bg-surface px-3.5 py-2.5 text-sm leading-relaxed text-foreground shadow-xs transition-colors",
+              "placeholder:text-muted",
+              "hover:border-border-strong",
+              "focus-visible:border-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
+              "disabled:cursor-not-allowed disabled:bg-muted-surface disabled:opacity-60",
+            )}
+          />
         </div>
 
         {/* Dropzone or Preview */}
@@ -384,8 +423,16 @@ export function UploadZone({ id, headingId, className }: UploadZoneProps) {
         {isUploading && (
           <FileValidationMessage
             tone="loading"
-            message="Mengunggah gambar dan memulai pemeriksaan..."
-            detail="Mohon tunggu sebentar, Anda akan diarahkan ke halaman status pemeriksaan."
+            message={
+              env.useMockApi
+                ? "Mengunggah gambar dan memulai pemeriksaan..."
+                : "Sedang memeriksa klaim dan menelusuri sumber referensi..."
+            }
+            detail={
+              env.useMockApi
+                ? "Mohon tunggu sebentar, Anda akan diarahkan ke halaman status pemeriksaan."
+                : "Proses ini dapat memakan waktu hingga satu atau dua menit. Mohon jangan menutup halaman ini."
+            }
           />
         )}
 
@@ -422,7 +469,7 @@ export function UploadZone({ id, headingId, className }: UploadZoneProps) {
                   className="size-4 motion-safe:animate-spin"
                   aria-hidden="true"
                 />
-                Memulai pemeriksaan...
+                Sedang memeriksa...
               </>
             ) : (
               <>

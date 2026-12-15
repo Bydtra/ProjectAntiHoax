@@ -50,6 +50,8 @@ export const analysisResponseSchema: z.ZodType<Analysis> = z
     verdict: verdictSchema.nullish().catch(null),
     summary: z.string().nullish(),
     explanation: z.string().nullish(),
+    keyword: z.string().nullish(),
+    verdict_label: z.string().nullish(),
     supporting_evidence: z.array(z.string()).nullish(),
     contradicting_evidence: z.array(z.string()).nullish(),
     limitations_note: z.string().nullish(),

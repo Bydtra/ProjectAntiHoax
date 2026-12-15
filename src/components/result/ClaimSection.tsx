@@ -11,9 +11,11 @@ import type { AnalysisClaim } from "@/features/analyses/types/analysis.types";
 
 export interface ClaimSectionProps {
   claims: AnalysisClaim[];
+  /** Kata kunci pencarian yang dideteksi backend (opsional). */
+  keyword?: string | null;
 }
 
-export function ClaimSection({ claims }: ClaimSectionProps) {
+export function ClaimSection({ claims, keyword }: ClaimSectionProps) {
   return (
     <Card className="shadow-soft">
       <CardHeader>
@@ -61,6 +63,15 @@ export function ClaimSection({ claims }: ClaimSectionProps) {
               </li>
             ))}
           </ol>
+        )}
+
+        {keyword && (
+          <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-border pt-4 text-sm">
+            <span className="text-xs font-semibold tracking-[0.08em] text-muted-foreground uppercase">
+              Kata kunci
+            </span>
+            <Badge variant="outline">{keyword}</Badge>
+          </div>
         )}
       </CardContent>
     </Card>

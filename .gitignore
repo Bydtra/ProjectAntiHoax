@@ -24,3 +24,8 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+.antigravity/
+backend/bin/
+backend/__pycache__/
+backend/venv/
