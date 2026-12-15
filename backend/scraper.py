@@ -217,6 +217,17 @@ def _extract_url_from_gnews_b64(article_id: str) -> str:
     return ""
 
 
+def _decode_gnews_sync(gnews_url: str) -> str:
+    try:
+        from googlenewsdecoder import gnewsdecoder
+        res = gnewsdecoder(gnews_url, interval=0.2)
+        if isinstance(res, dict) and res.get("status") and res.get("decoded_url"):
+            return res["decoded_url"]
+    except Exception:
+        pass
+    return ""
+
+
 async def _decode_google_news_url(client: httpx.AsyncClient, gnews_url: str, fallback_url: str = "") -> str:
     if "news.google.com" not in gnews_url:
         return gnews_url
@@ -231,29 +242,23 @@ async def _decode_google_news_url(client: httpx.AsyncClient, gnews_url: str, fal
         if direct_url:
             return direct_url
 
+        lib_url = await asyncio.to_thread(_decode_gnews_sync, gnews_url)
+        if lib_url and lib_url.startswith("http") and "news.google.com" not in lib_url:
+            return lib_url
+
         req_headers = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             "Accept-Language": "id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7",
             "Cookie": "SOCS=CAESHAgBEhJnd3NfMjAyMzA4MTAtMF9SQzIaAmVuIAEaBgiA_LyaBg",
         }
-
-        m_sig = m_ts = None
-        for endpoint in (f"https://news.google.com/articles/{article_id}", f"https://news.google.com/rss/articles/{article_id}"):
-            page_resp = await client.get(endpoint, headers=req_headers, timeout=3.5)
-            final_landed = str(page_resp.url)
-            if final_landed.startswith("http") and "news.google.com" not in final_landed:
-                return final_landed
-
-            m_au = re.search(r'data-n-au=["\']([^"\']+)["\']', page_resp.text)
-            if m_au and m_au.group(1).startswith("http"):
-                return urllib.parse.unquote(m_au.group(1))
-
-            m_sig = re.search(r'data-n-a-sg=["\']([^"\']+)["\']', page_resp.text)
-            m_ts = re.search(r'data-n-a-ts=["\']([^"\']+)["\']', page_resp.text)
-            if m_sig and m_ts:
-                break
-
+        page_resp = await client.get(
+            f"https://news.google.com/rss/articles/{article_id}",
+            headers=req_headers,
+            timeout=3.5,
+        )
+        m_sig = re.search(r'data-n-a-sg=["\']([^"\']+)["\']', page_resp.text)
+        m_ts = re.search(r'data-n-a-ts=["\']([^"\']+)["\']', page_resp.text)
         if m_sig and m_ts:
             inner = (
                 '["garturlreq",[["X","X",["X","X"],null,null,1,1,"US:en",null,1,null,null,null,null,null,0,1],'
@@ -273,7 +278,7 @@ async def _decode_google_news_url(client: httpx.AsyncClient, gnews_url: str, fal
                 },
                 timeout=3.5,
             )
-            m_url = re.search(r'\["garturlres","(https?:[^"\\]+)', batch_resp.text)
+            m_url = re.search(r'garturlres\\?",\\?"(https?:[^"\\]+)', batch_resp.text)
             if m_url:
                 decoded = m_url.group(1).encode("utf-8").decode("unicode_escape")
                 if decoded.startswith("http"):
