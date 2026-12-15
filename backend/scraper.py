@@ -201,6 +201,22 @@ async def ambil_konten_artikel(url: str) -> str:
 
 
 
+def _extract_url_from_gnews_b64(article_id: str) -> str:
+    try:
+        padded = article_id + "=" * (-len(article_id) % 4)
+        raw = base64.urlsafe_b64decode(padded)
+        m = re.search(rb"https?://[\x21-\x7e]+", raw)
+        if m:
+            candidate = m.group(0).decode("utf-8", errors="ignore")
+            # Potong trailing byte protobuf non-URL jika ada
+            candidate = re.split(r'[\x00-\x20"<>\\^`{|}]', candidate)[0]
+            if candidate.startswith("http") and "news.google.com" not in candidate:
+                return candidate
+    except Exception:
+        pass
+    return ""
+
+
 async def _decode_google_news_url(client: httpx.AsyncClient, gnews_url: str, fallback_url: str = "") -> str:
     if "news.google.com" not in gnews_url:
         return gnews_url
@@ -208,42 +224,66 @@ async def _decode_google_news_url(client: httpx.AsyncClient, gnews_url: str, fal
         parsed = urlparse(gnews_url)
         parts = [p for p in parsed.path.split("/") if p]
         article_id = parts[-1] if parts else ""
-        if article_id:
-            page_resp = await client.get(
-                f"https://news.google.com/articles/{article_id}",
-                headers={"User-Agent": HEADERS["User-Agent"]},
-                timeout=2.5,
-            )
-            m_au = re.search(r'data-n-au="([^"]+)"', page_resp.text)
-            if m_au and m_au.group(1).startswith("http"):
-                return urllib.parse.unquote(m_au.group(1))
+        if not article_id:
+            return gnews_url
 
-            m_sig = re.search(r'data-n-a-sg="([^"]+)"', page_resp.text)
-            m_ts = re.search(r'data-n-a-ts="([^"]+)"', page_resp.text)
-            if m_sig and m_ts:
-                inner = json.dumps([
-                    "garturlreq",
-                    [["en-US", "US", ["FINANCE_TOP_INDICES", "WEB_TEST_1_0_0"], None, None, 1, 1, "US:en", None, 180, None, None, None, None, None, 0, None, None, [1608992183, 723341000]], "en-US", "US", 1, [2, 3, 4, 8], 1, 0, "655000234", 0, 0, None, 0],
-                    article_id,
-                    int(m_ts.group(1)),
-                    m_sig.group(1),
-                ])
-                payload = urllib.parse.urlencode({"f.req": json.dumps([[["Fbv4je", inner, None, "generic"]]])})
-                batch_resp = await client.post(
-                    "https://news.google.com/_/DotsSplashUi/data/batchexecute",
-                    content=payload,
-                    headers={
-                        "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
-                        "User-Agent": HEADERS["User-Agent"],
-                    },
-                    timeout=2.5,
-                )
-                m_url = re.search(r'\["garturlres","(https?:[^"\\]+)', batch_resp.text)
-                if m_url:
-                    return m_url.group(1).encode("utf-8").decode("unicode_escape")
+        # 1. Coba dekode langsung dari token base64 CBMi...
+        direct_url = _extract_url_from_gnews_b64(article_id)
+        if direct_url:
+            return direct_url
+
+        # 2. Ambil signature & timestamp dari /rss/articles/{article_id}
+        page_resp = await client.get(
+            f"https://news.google.com/rss/articles/{article_id}",
+            headers={"User-Agent": HEADERS["User-Agent"]},
+            timeout=3.0,
+        )
+        m_au = re.search(r'data-n-au=["\']([^"\']+)["\']', page_resp.text)
+        if m_au and m_au.group(1).startswith("http"):
+            return urllib.parse.unquote(m_au.group(1))
+
+        m_sig = re.search(r'data-n-a-sg=["\']([^"\']+)["\']', page_resp.text)
+        m_ts = re.search(r'data-n-a-ts=["\']([^"\']+)["\']', page_resp.text)
+        if m_sig and m_ts:
+            inner = json.dumps([
+                "garturlreq",
+                [
+                    ["id", "ID", ["FINANCE_TOP_INDICES", "WEB_TEST_1_0_0"], None, None, 1, 1, "ID:id", None, 180, None, None, None, None, None, 0, None, None, [1608992183, 723341000]],
+                    "id",
+                    "ID",
+                    1,
+                    [2, 3, 4, 8],
+                    1,
+                    0,
+                    "655000234",
+                    0,
+                    0,
+                    None,
+                    0,
+                ],
+                article_id,
+                int(m_ts.group(1)),
+                m_sig.group(1),
+            ])
+            payload = urllib.parse.urlencode({"f.req": json.dumps([[["Fbv4je", inner, None, "generic"]]])})
+            batch_resp = await client.post(
+                "https://news.google.com/_/DotsSplashUi/data/batchexecute",
+                content=payload,
+                headers={
+                    "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+                    "User-Agent": HEADERS["User-Agent"],
+                },
+                timeout=3.0,
+            )
+            m_url = re.search(r'\["garturlres","(https?:[^"\\]+)', batch_resp.text)
+            if m_url:
+                decoded = m_url.group(1).encode("utf-8").decode("unicode_escape")
+                if decoded.startswith("http"):
+                    return decoded
     except Exception:
         pass
-    return fallback_url or gnews_url
+    # Jangan fallback ke homepage <source url="...">; kembalikan gnews_url agar tetap mengarah ke artikel
+    return gnews_url
 
 
 async def _ambil_thumbnail_artikel(client: httpx.AsyncClient, url: str) -> str:
