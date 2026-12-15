@@ -227,17 +227,25 @@ async def _decode_google_news_url(client: httpx.AsyncClient, gnews_url: str, fal
         if not article_id:
             return gnews_url
 
-        # 1. Coba dekode langsung dari token base64 CBMi...
         direct_url = _extract_url_from_gnews_b64(article_id)
         if direct_url:
             return direct_url
 
-        # 2. Ambil signature & timestamp dari /rss/articles/{article_id}
+        req_headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7",
+            "Cookie": "SOCS=CAESHAgBEhJnd3NfMjAyMzA4MTAtMF9SQzIaAmVuIAEaBgiA_LyaBg",
+        }
         page_resp = await client.get(
             f"https://news.google.com/rss/articles/{article_id}",
-            headers={"User-Agent": HEADERS["User-Agent"]},
-            timeout=3.0,
+            headers=req_headers,
+            timeout=3.5,
         )
+        final_landed = str(page_resp.url)
+        if final_landed.startswith("http") and "news.google.com" not in final_landed:
+            return final_landed
+
         m_au = re.search(r'data-n-au=["\']([^"\']+)["\']', page_resp.text)
         if m_au and m_au.group(1).startswith("http"):
             return urllib.parse.unquote(m_au.group(1))
@@ -271,9 +279,12 @@ async def _decode_google_news_url(client: httpx.AsyncClient, gnews_url: str, fal
                 content=payload,
                 headers={
                     "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
-                    "User-Agent": HEADERS["User-Agent"],
+                    "User-Agent": req_headers["User-Agent"],
+                    "Origin": "https://news.google.com",
+                    "Referer": "https://news.google.com/",
+                    "Cookie": req_headers["Cookie"],
                 },
-                timeout=3.0,
+                timeout=3.5,
             )
             m_url = re.search(r'\["garturlres","(https?:[^"\\]+)', batch_resp.text)
             if m_url:
@@ -282,7 +293,6 @@ async def _decode_google_news_url(client: httpx.AsyncClient, gnews_url: str, fal
                     return decoded
     except Exception:
         pass
-    # Jangan fallback ke homepage <source url="...">; kembalikan gnews_url agar tetap mengarah ke artikel
     return gnews_url
 
 
@@ -326,7 +336,7 @@ async def cari_google_news_rss(keyword: str, max_results: int = 4) -> list[dict]
     encoded = urllib.parse.quote(keyword)
     rss_url = f"https://news.google.com/rss/search?q={encoded}&hl=id&gl=ID&ceid=ID:id"
     try:
-        async with httpx.AsyncClient(timeout=4.0, follow_redirects=True) as client:
+        async with httpx.AsyncClient(timeout=4.5, follow_redirects=True) as client:
             resp = await client.get(rss_url, headers={"User-Agent": HEADERS["User-Agent"]})
             if resp.status_code != 200:
                 return []
@@ -350,10 +360,14 @@ async def cari_google_news_rss(keyword: str, max_results: int = 4) -> list[dict]
             )
             hasil = []
             for (title, link, source_url, pub_date, desc_clean), real_url in zip(raw_items, resolved_urls):
-                final_url = real_url if isinstance(real_url, str) and real_url.startswith("http") else (source_url or link)
+                final_url = real_url if isinstance(real_url, str) and real_url.startswith("http") else link
+                domain_sumber = urlparse(final_url if "news.google.com" not in final_url else (source_url or final_url)).netloc.lower()
+                if domain_sumber.startswith("www."):
+                    domain_sumber = domain_sumber[4:]
                 hasil.append({
                     "judul": title,
                     "url": final_url,
+                    "domain": domain_sumber,
                     "konten": f"Tanggal: {pub_date}\nRingkasan Berita: {desc_clean or title}",
                 })
             return hasil
@@ -776,8 +790,6 @@ async def health_check():
     }
 
 
-@app.post("/api/cek-hoaks")
-@app.post("/cek-hoaks")
 async def cek_hoaks(
     teks: Optional[str] = Form(None),
     gambar: Optional[UploadFile] = File(None),
@@ -805,6 +817,12 @@ async def cek_hoaks(
             artikel = await cek_klaim_web(keyword)
             hasil = await verifikasi_fakta(klaim, artikel)
 
+            def _get_domain(item: dict) -> str:
+                if item.get("domain"):
+                    return item["domain"]
+                host = urlparse(item.get("url", "")).netloc.lower()
+                return host[4:] if host.startswith("www.") else host
+
             respons_final = {
                 "klaim": klaim,
                 "keyword": keyword,
@@ -814,6 +832,7 @@ async def cek_hoaks(
                     {
                         "judul": a["judul"],
                         "url": a["url"],
+                        "domain": _get_domain(a),
                         "thumbnail": a.get("thumbnail", ""),
                     }
                     for a in artikel
