@@ -238,7 +238,25 @@ async def cek_klaim_web(keyword: str) -> list[dict]:
     hasil_tbh = hasil_tbh if isinstance(hasil_tbh, list) else []
     hasil_gnews = hasil_gnews if isinstance(hasil_gnews, list) else []
 
-    daftar_url = hasil_komdigi + hasil_tbh
+    def norm_url(u: str) -> str:
+        return u.split("?")[0].split("#")[0].rstrip("/").lower()
+
+    def norm_judul(j: str) -> str:
+        return re.sub(r"[^a-z0-9]+", " ", j.lower()).strip()
+
+    seen_urls: set[str] = set()
+    seen_titles: set[str] = set()
+    daftar_url = []
+    for item in hasil_komdigi + hasil_tbh:
+        nu = norm_url(item.get("url", ""))
+        nt = norm_judul(item.get("judul", ""))
+        if not nu or nu in seen_urls or (nt and nt in seen_titles):
+            continue
+        seen_urls.add(nu)
+        if nt:
+            seen_titles.add(nt)
+        daftar_url.append(item)
+
     hasil_lengkap = []
 
     stopwords = {"yang", "dan", "di", "ke", "dari", "ini", "itu", "untuk", "dengan", "pak", "bu", "bpk", "ibu", "soal", "tentang", "berita", "hoaks", "fakta"}
@@ -262,10 +280,17 @@ async def cek_klaim_web(keyword: str) -> list[dict]:
             "konten": konten,
         })
 
-    gnews_relevan = [
-        g for g in hasil_gnews
-        if any(w in g["judul"].lower() for w in kata_kunci_inti) or not kata_kunci_inti
-    ]
+    gnews_relevan = []
+    for g in hasil_gnews:
+        nu = norm_url(g.get("url", ""))
+        nt = norm_judul(g.get("judul", ""))
+        if not nu or nu in seen_urls or (nt and nt in seen_titles):
+            continue
+        if any(w in g["judul"].lower() for w in kata_kunci_inti) or not kata_kunci_inti:
+            seen_urls.add(nu)
+            if nt:
+                seen_titles.add(nt)
+            gnews_relevan.append(g)
 
     if not hasil_lengkap and gnews_relevan:
         target_gnews = gnews_relevan[:2]
