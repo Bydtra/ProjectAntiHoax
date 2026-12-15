@@ -263,7 +263,7 @@ async def cek_klaim_web(keyword: str) -> list[dict]:
     kata_kunci_inti = [w for w in re.findall(r"[a-z0-9]+", keyword.lower()) if len(w) > 2 and w not in stopwords]
 
     konten_list = await asyncio.gather(
-        *(ambil_konten_artikel(item["url"]) for item in daftar_url),
+        *(asyncio.wait_for(ambil_konten_artikel(item["url"]), timeout=4.5) for item in daftar_url),
         return_exceptions=True,
     )
     for item, konten in zip(daftar_url, konten_list):
