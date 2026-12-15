@@ -62,6 +62,24 @@ def judul_dari_url(url: str) -> str:
     return slug.replace("-", " ").title()
 
 
+def potong_head_tail(teks: str, max_chars: int = 3200) -> str:
+    if not teks:
+        return ""
+    # Hapus embed gambar Markdown & rapikan tautan URL panjang
+    teks = re.sub(r"!\[[^\]]*\]\([^)]+\)", "", teks)
+    teks = re.sub(r"\[([^\]]+)\]\(https?://[^)]+\)", r"\1", teks)
+    # Lompati menu navigasi atas sebelum judul artikel (# atau ===)
+    match_judul = re.search(r"(^#{1,2}\s+.+|^.+\n={3,})", teks[:2500], re.MULTILINE)
+    if match_judul and match_judul.start() > 150:
+        teks = teks[match_judul.start():]
+    teks = re.sub(r"\n{3,}", "\n\n", teks).strip()
+    if len(teks) <= max_chars:
+        return teks
+    head_len = int(max_chars * 0.68)  # ~2.200 karakter awal (klaim & teras berita)
+    tail_len = max_chars - head_len   # ~1.000 karakter akhir (kesimpulan/verdict)
+    return f"{teks[:head_len].rstrip()}\n\n[...bagian tengah diringkas...]\n\n{teks[-tail_len:].lstrip()}"
+
+
 def bersihkan_teks(teks: str) -> str:
     if "Markdown Content:" in teks:
         teks = teks.split("Markdown Content:", 1)[1]
@@ -78,7 +96,7 @@ def bersihkan_teks(teks: str) -> str:
             continue
         baris_bersih.append(s)
 
-    return "\n".join(baris_bersih)[:3500]
+    return potong_head_tail("\n".join(baris_bersih)[:3500])
 
 
 async def fetch_via_jina(target_url: str, timeout: int = 20) -> str:
@@ -244,9 +262,29 @@ async def cek_klaim_web(keyword: str) -> list[dict]:
             "konten": konten,
         })
 
-    for g in hasil_gnews:
-        if any(w in g["judul"].lower() for w in kata_kunci_inti) or not kata_kunci_inti:
-            hasil_lengkap.append(g)
+    gnews_relevan = [
+        g for g in hasil_gnews
+        if any(w in g["judul"].lower() for w in kata_kunci_inti) or not kata_kunci_inti
+    ]
+
+    if not hasil_lengkap and gnews_relevan:
+        target_gnews = gnews_relevan[:2]
+        konten_gnews = await asyncio.gather(
+            *(asyncio.wait_for(ambil_konten_artikel(g["url"]), timeout=6.0) for g in target_gnews),
+            return_exceptions=True,
+        )
+        for g, isi in zip(target_gnews, konten_gnews):
+            if isinstance(isi, str) and len(isi.strip()) > 120:
+                hasil_lengkap.append({
+                    "judul": g["judul"],
+                    "url": g["url"],
+                    "konten": f"{g['konten']}\n\nIsi Artikel:\n{isi}",
+                })
+            else:
+                hasil_lengkap.append(g)
+        hasil_lengkap.extend(gnews_relevan[2:])
+    else:
+        hasil_lengkap.extend(gnews_relevan)
 
     return hasil_lengkap[:5]
 
@@ -348,7 +386,7 @@ async def ekstrak_klaim_dan_keyword(teks: Optional[str], image_path: Optional[st
 
 async def verifikasi_fakta(klaim: str, artikel_rujukan: list[dict]) -> dict:
     konteks_sumber = "\n\n".join(
-        f"Judul: {a['judul']}\nURL: {a['url']}\nIsi:\n{a['konten'][:1800]}"
+        f"Judul: {a['judul']}\nURL: {a['url']}\nIsi:\n{a['konten'][:3500]}"
         for a in artikel_rujukan
     ) or "Tidak ditemukan artikel klarifikasi yang cocok di database Komdigi/TurnBackHoax."
 
