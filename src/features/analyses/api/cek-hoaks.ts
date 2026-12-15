@@ -31,6 +31,8 @@ export interface CekHoaksInput {
   image?: File | null;
 }
 
+const API_BASE = (import.meta.env.VITE_API_URL || "").replace(/\/$/, "");
+
 /** Waktu tunggu panjang: backend menjalankan LLM + scraping sumber secara berurutan. */
 const CEK_HOAKS_TIMEOUT_MS = 180_000;
 
@@ -110,7 +112,7 @@ export async function cekHoaks(
   if (teks) formData.append("teks", teks);
   if (input.image) formData.append("gambar", input.image);
 
-  const raw = await apiFetch<unknown>("/cek-hoaks", {
+  const raw = await apiFetch<unknown>(`${API_BASE}/api/cek-hoaks`, {
     method: "POST",
     body: formData,
     timeoutMs: CEK_HOAKS_TIMEOUT_MS,

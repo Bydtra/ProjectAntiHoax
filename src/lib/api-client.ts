@@ -1,6 +1,6 @@
-import { env } from "@/lib/env";
 import type { ApiErrorResponse } from "@/features/analyses/types/analysis.types";
 
+const API_BASE = (import.meta.env.VITE_API_URL || "").replace(/\/$/, "");
 const DEFAULT_TIMEOUT_MS = 30_000;
 
 export class ApiClientError extends Error {
@@ -128,8 +128,15 @@ export async function apiFetch<T>(
     signal: externalSignal,
     ...init
   } = options;
-  const normalizedPath = path.startsWith("/") ? path : `/${path}`;
-  const url = `${env.apiBaseUrl}${normalizedPath}`;
+  let url: string;
+  if (/^https?:\/\//i.test(path)) {
+    url = path;
+  } else {
+    const normalizedPath = path.startsWith("/") ? path : `/${path}`;
+    url = normalizedPath.startsWith("/api")
+      ? `${API_BASE}${normalizedPath}`
+      : `${API_BASE}/api${normalizedPath}`;
+  }
 
   const controller = new AbortController();
   const timeoutId = globalThis.setTimeout(() => {
