@@ -104,6 +104,7 @@ async def fetch_via_obscura(target_url: str, dump_mode: str = "text", timeout: i
         dump_mode,
         "--timeout",
         str(timeout),
+        stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
@@ -185,14 +186,23 @@ async def cek_klaim_web(keyword: str) -> list[dict]:
     daftar_url = hasil_komdigi + hasil_tbh
     hasil_lengkap = []
 
+    stopwords = {"yang", "dan", "di", "ke", "dari", "ini", "itu", "untuk", "dengan", "pak", "bu", "bpk", "ibu", "soal", "tentang", "berita", "hoaks", "fakta"}
+    kata_kunci_inti = [w for w in re.findall(r"[a-z0-9]+", keyword.lower()) if len(w) > 2 and w not in stopwords]
+
     for item in daftar_url:
         konten = await ambil_konten_artikel(item["url"])
-        if konten:
-            hasil_lengkap.append({
-                "judul": item["judul"],
-                "url": item["url"],
-                "konten": konten,
-            })
+        if not konten:
+            continue
+        gabungan = f"{item['judul']} {konten[:1200]}".lower()
+        cocok = sum(1 for w in kata_kunci_inti if w in gabungan)
+        min_cocok = max(1, len(kata_kunci_inti) // 2) if len(kata_kunci_inti) <= 2 else 2
+        if kata_kunci_inti and cocok < min_cocok:
+            continue
+        hasil_lengkap.append({
+            "judul": item["judul"],
+            "url": item["url"],
+            "konten": konten,
+        })
 
     return hasil_lengkap
 
@@ -211,15 +221,40 @@ def simpan_gambar_terkompresi(file_bytes: bytes, max_width: int = 1024) -> str:
     return tmp.name
 
 
-def parse_json_aman(raw_text: str) -> Optional[dict]:
+def normalisasi_keyword(teks: str) -> str:
+    koreksi = {
+        "ijasah": "ijazah",
+        "hoax": "hoaks",
+        "presidn": "presiden",
+        "vaksinasi": "vaksin",
+    }
+    kata = re.findall(r"[a-zA-Z0-9]+", teks.lower())
+    hapus = {"pak", "bu", "bpk", "ibu", "bang", "mas", "mbak"}
+    hasil = [koreksi.get(k, k) for k in kata if k not in hapus]
+    return " ".join(hasil[:5]).strip() or teks.strip()
+
+
+def bersihkan_output_hermes(raw_text: str) -> str:
     bersih = re.sub(r"\x1b\[[0-9;]*m", "", raw_text).strip()
-    match = re.search(r"\{.*\}", bersih, re.DOTALL)
-    if not match:
-        return None
-    try:
-        return json.loads(match.group(0))
-    except json.JSONDecodeError:
-        return None
+    if "Berdasarkan referensi di atas, kembalikan HANYA JSON valid tanpa teks lain:" in bersih:
+        bersih = bersih.split("Berdasarkan referensi di atas, kembalikan HANYA JSON valid tanpa teks lain:")[-1]
+    elif "Teks input:" in bersih and bersih.startswith("Query:"):
+        baris = bersih.splitlines()
+        bersih = "\n".join(b for b in baris if not b.startswith("Query:"))
+    return bersih.strip()
+
+
+def parse_json_aman(raw_text: str) -> Optional[dict]:
+    bersih = bersihkan_output_hermes(raw_text)
+    kandidat = re.findall(r"\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}", bersih, re.DOTALL)
+    for blok in reversed(kandidat):
+        try:
+            obj = json.loads(blok)
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            continue
+    return None
 
 
 async def tanya_hermes(prompt: str, image_path: Optional[str] = None) -> str:
@@ -229,7 +264,7 @@ async def tanya_hermes(prompt: str, image_path: Optional[str] = None) -> str:
             detail=f"Hermes CLI tidak ditemukan di {HERMES_BIN}. Jalankan endpoint ini di VPS.",
         )
 
-    cmd = [HERMES_BIN, "chat", "-q", prompt]
+    cmd = [HERMES_BIN, "chat", "-Q", "--oneshot", "--accept-hooks", "--source", "tool", "-q", prompt]
     if image_path:
         cmd.extend(["--image", image_path])
 
@@ -249,15 +284,19 @@ async def tanya_hermes(prompt: str, image_path: Optional[str] = None) -> str:
 
 async def ekstrak_klaim_dan_keyword(teks: Optional[str], image_path: Optional[str]) -> dict:
     prompt = (
-        "Analisis teks atau gambar berita/pesan ini. Kembalikan HANYA JSON valid tanpa teks lain:\n"
-        '{"klaim": "ringkasan 1 kalimat klaim utama", "keyword": "2 sampai 4 kata kunci inti pencarian"}\n'
+        "Analisis teks atau gambar berita/pesan ini. Perbaiki salah ketik (typo) ejaan bahasa Indonesia pada keyword "
+        "(contoh: 'ijasah' menjadi 'ijazah'), dan hapus kata sapaan seperti 'pak/bu' pada keyword pencarian.\n"
+        "Kembalikan HANYA JSON valid tanpa teks lain:\n"
+        '{"klaim": "ringkasan 1 kalimat klaim utama", "keyword": "2 sampai 4 kata kunci baku inti pencarian"}\n'
         f"Teks input: {teks or '(lihat gambar terlampir)'}"
     )
     raw = await tanya_hermes(prompt, image_path=image_path)
     parsed = parse_json_aman(raw)
-    if parsed:
+    if parsed and parsed.get("keyword"):
+        parsed["keyword"] = normalisasi_keyword(parsed["keyword"])
         return parsed
-    return {"klaim": teks or "Klaim dari gambar", "keyword": (teks or raw)[:60]}
+    fallback_teks = (teks or "Klaim dari gambar").strip()
+    return {"klaim": fallback_teks, "keyword": normalisasi_keyword(fallback_teks)}
 
 
 async def verifikasi_fakta(klaim: str, artikel_rujukan: list[dict]) -> dict:
@@ -278,9 +317,15 @@ async def verifikasi_fakta(klaim: str, artikel_rujukan: list[dict]) -> dict:
     parsed = parse_json_aman(raw)
     if parsed:
         return parsed
+    teks_bersih = bersihkan_output_hermes(raw)
+    if not teks_bersih or teks_bersih.startswith("Query:") or "Referensi Cek Fakta:" in teks_bersih:
+        if not artikel_rujukan:
+            teks_bersih = "Belum ditemukan artikel klarifikasi yang cocok di database Komdigi maupun TurnBackHoax untuk klaim tersebut."
+        else:
+            teks_bersih = "Ditemukan referensi terkait, namun sistem belum dapat menyimpulkan kebenaran klaim secara otomatis. Silakan periksa tautan referensi yang tersedia."
     return {
         "status": "BELUM TERVERIFIKASI",
-        "penjelasan": re.sub(r"\x1b\[[0-9;]*m", "", raw)[:600],
+        "penjelasan": teks_bersih[:600],
         "sumber_valid": [a["url"] for a in artikel_rujukan],
     }
 
