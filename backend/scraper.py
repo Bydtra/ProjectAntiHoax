@@ -201,30 +201,122 @@ async def ambil_konten_artikel(url: str) -> str:
 
 
 
+async def _decode_google_news_url(client: httpx.AsyncClient, gnews_url: str, fallback_url: str = "") -> str:
+    if "news.google.com" not in gnews_url:
+        return gnews_url
+    try:
+        parsed = urlparse(gnews_url)
+        parts = [p for p in parsed.path.split("/") if p]
+        article_id = parts[-1] if parts else ""
+        if article_id:
+            page_resp = await client.get(
+                f"https://news.google.com/articles/{article_id}",
+                headers={"User-Agent": HEADERS["User-Agent"]},
+                timeout=2.5,
+            )
+            m_au = re.search(r'data-n-au="([^"]+)"', page_resp.text)
+            if m_au and m_au.group(1).startswith("http"):
+                return urllib.parse.unquote(m_au.group(1))
+
+            m_sig = re.search(r'data-n-a-sg="([^"]+)"', page_resp.text)
+            m_ts = re.search(r'data-n-a-ts="([^"]+)"', page_resp.text)
+            if m_sig and m_ts:
+                inner = json.dumps([
+                    "garturlreq",
+                    [["en-US", "US", ["FINANCE_TOP_INDICES", "WEB_TEST_1_0_0"], None, None, 1, 1, "US:en", None, 180, None, None, None, None, None, 0, None, None, [1608992183, 723341000]], "en-US", "US", 1, [2, 3, 4, 8], 1, 0, "655000234", 0, 0, None, 0],
+                    article_id,
+                    int(m_ts.group(1)),
+                    m_sig.group(1),
+                ])
+                payload = urllib.parse.urlencode({"f.req": json.dumps([[["Fbv4je", inner, None, "generic"]]])})
+                batch_resp = await client.post(
+                    "https://news.google.com/_/DotsSplashUi/data/batchexecute",
+                    content=payload,
+                    headers={
+                        "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+                        "User-Agent": HEADERS["User-Agent"],
+                    },
+                    timeout=2.5,
+                )
+                m_url = re.search(r'\["garturlres","(https?:[^"\\]+)', batch_resp.text)
+                if m_url:
+                    return m_url.group(1).encode("utf-8").decode("unicode_escape")
+    except Exception:
+        pass
+    return fallback_url or gnews_url
+
+
+async def _ambil_thumbnail_artikel(client: httpx.AsyncClient, url: str) -> str:
+    if not url or "news.google.com" in url:
+        return ""
+    try:
+        async with client.stream(
+            "GET",
+            url,
+            headers={"User-Agent": HEADERS["User-Agent"], "Accept": "text/html"},
+            timeout=2.2,
+            follow_redirects=True,
+        ) as resp:
+            if resp.status_code >= 400:
+                return ""
+            chunks = []
+            total = 0
+            async for chunk in resp.aiter_bytes():
+                chunks.append(chunk)
+                total += len(chunk)
+                if total >= 32768:
+                    break
+            head_html = b"".join(chunks).decode("utf-8", errors="ignore")
+            patterns = [
+                r'<meta[^>]+(?:property|name)=["\'](?:og:image|twitter:image)["\'][^>]+content=["\']([^"\']+)["\']',
+                r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+(?:property|name)=["\'](?:og:image|twitter:image)["\']',
+            ]
+            for pat in patterns:
+                m = re.search(pat, head_html, re.IGNORECASE)
+                if m:
+                    img_url = urllib.parse.urljoin(str(resp.url), m.group(1).strip())
+                    if img_url.startswith("http"):
+                        return img_url
+    except Exception:
+        pass
+    return ""
+
+
 async def cari_google_news_rss(keyword: str, max_results: int = 4) -> list[dict]:
     encoded = urllib.parse.quote(keyword)
     rss_url = f"https://news.google.com/rss/search?q={encoded}&hl=id&gl=ID&ceid=ID:id"
     try:
         async with httpx.AsyncClient(timeout=4.0, follow_redirects=True) as client:
-            resp = await client.get(rss_url, headers={"User-Agent": "Mozilla/5.0"})
+            resp = await client.get(rss_url, headers={"User-Agent": HEADERS["User-Agent"]})
             if resp.status_code != 200:
                 return []
-        root = ET.fromstring(resp.text)
-        hasil = []
-        for item in root.findall(".//item")[:max_results]:
-            title = (item.findtext("title") or "").strip()
-            link = (item.findtext("link") or "").strip()
-            pub_date = (item.findtext("pubDate") or "").strip()
-            desc_raw = item.findtext("description") or ""
-            desc_clean = re.sub(r"<[^>]+>", " ", desc_raw)
-            desc_clean = re.sub(r"\s+", " ", desc_clean).strip()
-            if title and link:
+            root = ET.fromstring(resp.text)
+            raw_items = []
+            for item in root.findall(".//item")[:max_results]:
+                title = (item.findtext("title") or "").strip()
+                link = (item.findtext("link") or "").strip()
+                source_el = item.find("source")
+                source_url = (source_el.attrib.get("url", "") if source_el is not None else "").strip()
+                pub_date = (item.findtext("pubDate") or "").strip()
+                desc_raw = item.findtext("description") or ""
+                desc_clean = re.sub(r"<[^>]+>", " ", desc_raw)
+                desc_clean = re.sub(r"\s+", " ", desc_clean).strip()
+                if title and link:
+                    raw_items.append((title, link, source_url, pub_date, desc_clean))
+
+            resolved_urls = await asyncio.gather(
+                *(_decode_google_news_url(client, item[1], item[2]) for item in raw_items),
+                return_exceptions=True,
+            )
+            hasil = []
+            for (title, link, source_url, pub_date, desc_clean), real_url in zip(raw_items, resolved_urls):
+                final_url = real_url if isinstance(real_url, str) and real_url.startswith("http") else (source_url or link)
                 hasil.append({
                     "judul": title,
-                    "url": link,
+                    "url": final_url,
                     "konten": f"Tanggal: {pub_date}\nRingkasan Berita: {desc_clean or title}",
                 })
-        return hasil
+            return hasil
     except Exception:
         return []
 
@@ -297,7 +389,7 @@ async def cek_klaim_web(keyword: str) -> list[dict]:
     if not hasil_lengkap and gnews_relevan:
         target_gnews = gnews_relevan[:2]
         konten_gnews = await asyncio.gather(
-            *(asyncio.wait_for(ambil_konten_artikel(g["url"]), timeout=6.0) for g in target_gnews),
+            *(asyncio.wait_for(ambil_konten_artikel(g["url"]), timeout=5.0) for g in target_gnews),
             return_exceptions=True,
         )
         for g, isi in zip(target_gnews, konten_gnews):
@@ -313,7 +405,17 @@ async def cek_klaim_web(keyword: str) -> list[dict]:
     else:
         hasil_lengkap.extend(gnews_relevan)
 
-    return hasil_lengkap[:5]
+    final_refs = hasil_lengkap[:5]
+    if final_refs:
+        async with httpx.AsyncClient(timeout=2.5, follow_redirects=True) as thumb_client:
+            thumbs = await asyncio.gather(
+                *(_ambil_thumbnail_artikel(thumb_client, ref["url"]) for ref in final_refs),
+                return_exceptions=True,
+            )
+            for ref, thumb in zip(final_refs, thumbs):
+                ref["thumbnail"] = thumb if isinstance(thumb, str) else ""
+
+    return final_refs
 
 
 # Fungsi integrasi Hermes CLI untuk analisis gambar dan verifikasi fakta
@@ -634,7 +736,6 @@ async def health_check():
     }
 
 
-@app.post("/api/cek-hoaks")
 async def cek_hoaks(
     teks: Optional[str] = Form(None),
     gambar: Optional[UploadFile] = File(None),
@@ -668,7 +769,12 @@ async def cek_hoaks(
                 "status": hasil.get("status", "BELUM TERVERIFIKASI"),
                 "penjelasan": hasil.get("penjelasan", ""),
                 "referensi": [
-                    {"judul": a["judul"], "url": a["url"]} for a in artikel
+                    {
+                        "judul": a["judul"],
+                        "url": a["url"],
+                        "thumbnail": a.get("thumbnail", ""),
+                    }
+                    for a in artikel
                 ],
             }
             if cache_key:
