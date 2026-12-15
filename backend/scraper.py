@@ -2,6 +2,8 @@ import time
 import urllib.parse
 import xml.etree.ElementTree as ET
 import asyncio
+import base64
+import mimetypes
 import io
 import json
 import os
@@ -364,7 +366,188 @@ def parse_json_aman(raw_text: str) -> Optional[dict]:
     return None
 
 
+_COPILOT_JWT_CACHE: dict[str, tuple[str, float, str]] = {}
+
+
+def _baca_env_hermes() -> dict[str, str]:
+    hasil: dict[str, str] = {}
+    env_path = Path.home() / ".hermes" / ".env"
+    if not env_path.exists():
+        return hasil
+    try:
+        for line in env_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            s = line.strip()
+            if not s or s.startswith("#") or "=" not in s:
+                continue
+            k, v = s.split("=", 1)
+            hasil[k.strip()] = v.strip().strip('"').strip("'")
+    except Exception:
+        pass
+    return hasil
+
+
+def _ambil_jwt_disk_hermes() -> Optional[tuple[str, str]]:
+    jwt_path = Path.home() / ".hermes" / ".copilot_jwt.json"
+    if not jwt_path.exists():
+        return None
+    try:
+        store = json.loads(jwt_path.read_text(encoding="utf-8-sig"))
+        now = time.time()
+        kandidat = [
+            v for v in store.values()
+            if isinstance(v, dict)
+            and v.get("api_token")
+            and float(v.get("expires_at", 0) or 0) - 120 > now
+        ]
+        if not kandidat:
+            return None
+        kandidat.sort(key=lambda x: float(x.get("expires_at", 0) or 0), reverse=True)
+        terbaru = kandidat[0]
+        base = (terbaru.get("base_url") or "https://api.individual.githubcopilot.com").rstrip("/")
+        return str(terbaru["api_token"]).strip(), base
+    except Exception:
+        return None
+
+
+def _ambil_kredensial_copilot() -> list[dict]:
+    kandidat: list[dict] = []
+    env_hermes = _baca_env_hermes()
+    for var_name in ("COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"):
+        val = (os.getenv(var_name) or env_hermes.get(var_name) or "").strip()
+        if val and not val.startswith("ghp_"):
+            kandidat.append({
+                "access_token": val,
+                "base_url": "https://api.individual.githubcopilot.com",
+                "priority": 100,
+            })
+
+    auth_path = Path.home() / ".hermes" / "auth.json"
+    if auth_path.exists():
+        try:
+            data = json.loads(auth_path.read_text(encoding="utf-8"))
+            pool = data.get("credential_pool", {}).get("copilot", [])
+            aktif = [
+                item for item in pool
+                if item.get("access_token")
+                and item.get("last_status") != "exhausted"
+                and item.get("failure_reason") != "auth"
+            ]
+            aktif.sort(key=lambda x: x.get("priority", 0), reverse=True)
+            kandidat.extend(aktif)
+        except Exception:
+            pass
+    return kandidat
+
+
+async def _tukar_token_copilot(client: httpx.AsyncClient, raw_token: str, default_base: str) -> tuple[str, str]:
+    if raw_token.startswith("tid="):
+        return raw_token, default_base
+
+    now = time.time()
+    cached = _COPILOT_JWT_CACHE.get(raw_token)
+    if cached and cached[1] - 120 > now:
+        return cached[0], cached[2]
+
+    resp = await client.get(
+        "https://api.github.com/copilot_internal/v2/token",
+        headers={
+            "Authorization": f"token {raw_token}",
+            "Accept": "application/json",
+            "Editor-Version": "vscode/1.104.1",
+            "X-GitHub-Api-Version": "2026-08-01",
+            "User-Agent": "HermesAgent/1.0",
+        },
+        timeout=10.0,
+    )
+    resp.raise_for_status()
+    payload = resp.json()
+    jwt_token = payload["token"]
+    expires_at = float(payload.get("expires_at") or (now + 1500))
+    api_base = (payload.get("endpoints") or {}).get("api") or default_base
+    _COPILOT_JWT_CACHE[raw_token] = (jwt_token, expires_at, api_base)
+    return jwt_token, api_base
+
+
+async def _kirim_chat_copilot(
+    client: httpx.AsyncClient,
+    api_token: str,
+    api_base: str,
+    content: object,
+    is_vision: bool,
+) -> str:
+    headers = {
+        "Authorization": f"Bearer {api_token}",
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "Editor-Version": "vscode/1.104.1",
+        "User-Agent": "HermesAgent/1.0",
+        "Copilot-Integration-Id": "vscode-chat",
+        "Openai-Intent": "conversation-edits",
+        "x-initiator": "user",
+        "X-GitHub-Api-Version": "2026-08-01",
+    }
+    if is_vision:
+        headers["Copilot-Vision-Request"] = "true"
+
+    resp = await client.post(
+        f"{api_base.rstrip('/')}/chat/completions",
+        headers=headers,
+        json={
+            "model": "gpt-4.1",
+            "messages": [{"role": "user", "content": content}],
+            "temperature": 0.1,
+        },
+    )
+    resp.raise_for_status()
+    data = resp.json()
+    return data["choices"][0]["message"]["content"].strip()
+
+
+async def _tanya_copilot_httpx(prompt: str, image_path: Optional[str] = None) -> str:
+    is_vision = bool(image_path and os.path.exists(image_path))
+    if is_vision:
+        mime = mimetypes.guess_type(image_path)[0] or "image/jpeg"
+        with open(image_path, "rb") as img_f:
+            b64 = base64.b64encode(img_f.read()).decode("ascii")
+        content: object = [
+            {"type": "text", "text": prompt},
+            {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
+        ]
+    else:
+        content = prompt
+
+    async with httpx.AsyncClient(timeout=25.0) as client:
+        jwt_disk = _ambil_jwt_disk_hermes()
+        if jwt_disk:
+            try:
+                return await _kirim_chat_copilot(client, jwt_disk[0], jwt_disk[1], content, is_vision)
+            except Exception:
+                pass
+
+        kandidat = _ambil_kredensial_copilot()
+        if not kandidat:
+            raise RuntimeError("Tidak ada kredensial Copilot aktif di .env maupun auth.json")
+
+        last_err: Optional[Exception] = None
+        for entry in kandidat:
+            try:
+                raw_token = entry["access_token"].strip()
+                default_base = (entry.get("base_url") or "https://api.individual.githubcopilot.com").rstrip("/")
+                api_token, api_base = await _tukar_token_copilot(client, raw_token, default_base)
+                return await _kirim_chat_copilot(client, api_token, api_base, content, is_vision)
+            except Exception as exc:
+                _COPILOT_JWT_CACHE.pop(entry.get("access_token", ""), None)
+                last_err = exc
+
+    raise RuntimeError(f"Semua kredensial Copilot gagal: {last_err}")
+
+
 async def tanya_hermes(prompt: str, image_path: Optional[str] = None) -> str:
+    try:
+        return await _tanya_copilot_httpx(prompt, image_path=image_path)
+    except Exception:
+        pass
+
     if not os.path.exists(HERMES_BIN):
         raise HTTPException(
             status_code=503,
