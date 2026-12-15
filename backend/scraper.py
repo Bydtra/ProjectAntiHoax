@@ -237,42 +237,29 @@ async def _decode_google_news_url(client: httpx.AsyncClient, gnews_url: str, fal
             "Accept-Language": "id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7",
             "Cookie": "SOCS=CAESHAgBEhJnd3NfMjAyMzA4MTAtMF9SQzIaAmVuIAEaBgiA_LyaBg",
         }
-        page_resp = await client.get(
-            f"https://news.google.com/rss/articles/{article_id}",
-            headers=req_headers,
-            timeout=3.5,
-        )
-        final_landed = str(page_resp.url)
-        if final_landed.startswith("http") and "news.google.com" not in final_landed:
-            return final_landed
 
-        m_au = re.search(r'data-n-au=["\']([^"\']+)["\']', page_resp.text)
-        if m_au and m_au.group(1).startswith("http"):
-            return urllib.parse.unquote(m_au.group(1))
+        m_sig = m_ts = None
+        for endpoint in (f"https://news.google.com/articles/{article_id}", f"https://news.google.com/rss/articles/{article_id}"):
+            page_resp = await client.get(endpoint, headers=req_headers, timeout=3.5)
+            final_landed = str(page_resp.url)
+            if final_landed.startswith("http") and "news.google.com" not in final_landed:
+                return final_landed
 
-        m_sig = re.search(r'data-n-a-sg=["\']([^"\']+)["\']', page_resp.text)
-        m_ts = re.search(r'data-n-a-ts=["\']([^"\']+)["\']', page_resp.text)
+            m_au = re.search(r'data-n-au=["\']([^"\']+)["\']', page_resp.text)
+            if m_au and m_au.group(1).startswith("http"):
+                return urllib.parse.unquote(m_au.group(1))
+
+            m_sig = re.search(r'data-n-a-sg=["\']([^"\']+)["\']', page_resp.text)
+            m_ts = re.search(r'data-n-a-ts=["\']([^"\']+)["\']', page_resp.text)
+            if m_sig and m_ts:
+                break
+
         if m_sig and m_ts:
-            inner = json.dumps([
-                "garturlreq",
-                [
-                    ["id", "ID", ["FINANCE_TOP_INDICES", "WEB_TEST_1_0_0"], None, None, 1, 1, "ID:id", None, 180, None, None, None, None, None, 0, None, None, [1608992183, 723341000]],
-                    "id",
-                    "ID",
-                    1,
-                    [2, 3, 4, 8],
-                    1,
-                    0,
-                    "655000234",
-                    0,
-                    0,
-                    None,
-                    0,
-                ],
-                article_id,
-                int(m_ts.group(1)),
-                m_sig.group(1),
-            ])
+            inner = (
+                '["garturlreq",[["X","X",["X","X"],null,null,1,1,"US:en",null,1,null,null,null,null,null,0,1],'
+                '"X","X",1,[1,1,1],1,1,null,0,0,null,0],'
+                f'"{article_id}",{m_ts.group(1)},"{m_sig.group(1)}"]'
+            )
             payload = urllib.parse.urlencode({"f.req": json.dumps([[["Fbv4je", inner, None, "generic"]]])})
             batch_resp = await client.post(
                 "https://news.google.com/_/DotsSplashUi/data/batchexecute",
