@@ -782,6 +782,8 @@ async def health_check():
     }
 
 
+@app.post("/api/cek-hoaks")
+@app.post("/cek-hoaks")
 async def cek_hoaks(
     teks: Optional[str] = Form(None),
     gambar: Optional[UploadFile] = File(None),
