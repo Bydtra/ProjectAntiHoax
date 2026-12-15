@@ -1,3 +1,6 @@
+import time
+import urllib.parse
+import xml.etree.ElementTree as ET
 import asyncio
 import io
 import json
@@ -177,11 +180,45 @@ async def ambil_konten_artikel(url: str) -> str:
     return bersihkan_teks(md)
 
 
+
+async def cari_google_news_rss(keyword: str, max_results: int = 4) -> list[dict]:
+    encoded = urllib.parse.quote(keyword)
+    rss_url = f"https://news.google.com/rss/search?q={encoded}&hl=id&gl=ID&ceid=ID:id"
+    try:
+        async with httpx.AsyncClient(timeout=4.0, follow_redirects=True) as client:
+            resp = await client.get(rss_url, headers={"User-Agent": "Mozilla/5.0"})
+            if resp.status_code != 200:
+                return []
+        root = ET.fromstring(resp.text)
+        hasil = []
+        for item in root.findall(".//item")[:max_results]:
+            title = (item.findtext("title") or "").strip()
+            link = (item.findtext("link") or "").strip()
+            pub_date = (item.findtext("pubDate") or "").strip()
+            desc_raw = item.findtext("description") or ""
+            desc_clean = re.sub(r"<[^>]+>", " ", desc_raw)
+            desc_clean = re.sub(r"\s+", " ", desc_clean).strip()
+            if title and link:
+                hasil.append({
+                    "judul": title,
+                    "url": link,
+                    "konten": f"Tanggal: {pub_date}\nRingkasan Berita: {desc_clean or title}",
+                })
+        return hasil
+    except Exception:
+        return []
+
+
 async def cek_klaim_web(keyword: str) -> list[dict]:
-    hasil_komdigi, hasil_tbh = await asyncio.gather(
-        cari_komdigi(keyword, max_results=2),
-        cari_turnbackhoax(keyword, max_results=2),
+    hasil_komdigi, hasil_tbh, hasil_gnews = await asyncio.gather(
+        asyncio.wait_for(cari_komdigi(keyword, max_results=2), timeout=5.0),
+        asyncio.wait_for(cari_turnbackhoax(keyword, max_results=2), timeout=5.0),
+        cari_google_news_rss(keyword, max_results=4),
+        return_exceptions=True,
     )
+    hasil_komdigi = hasil_komdigi if isinstance(hasil_komdigi, list) else []
+    hasil_tbh = hasil_tbh if isinstance(hasil_tbh, list) else []
+    hasil_gnews = hasil_gnews if isinstance(hasil_gnews, list) else []
 
     daftar_url = hasil_komdigi + hasil_tbh
     hasil_lengkap = []
@@ -189,9 +226,12 @@ async def cek_klaim_web(keyword: str) -> list[dict]:
     stopwords = {"yang", "dan", "di", "ke", "dari", "ini", "itu", "untuk", "dengan", "pak", "bu", "bpk", "ibu", "soal", "tentang", "berita", "hoaks", "fakta"}
     kata_kunci_inti = [w for w in re.findall(r"[a-z0-9]+", keyword.lower()) if len(w) > 2 and w not in stopwords]
 
-    for item in daftar_url:
-        konten = await ambil_konten_artikel(item["url"])
-        if not konten:
+    konten_list = await asyncio.gather(
+        *(ambil_konten_artikel(item["url"]) for item in daftar_url),
+        return_exceptions=True,
+    )
+    for item, konten in zip(daftar_url, konten_list):
+        if not konten or isinstance(konten, Exception):
             continue
         gabungan = f"{item['judul']} {konten[:1200]}".lower()
         cocok = sum(1 for w in kata_kunci_inti if w in gabungan)
@@ -204,7 +244,11 @@ async def cek_klaim_web(keyword: str) -> list[dict]:
             "konten": konten,
         })
 
-    return hasil_lengkap
+    for g in hasil_gnews:
+        if any(w in g["judul"].lower() for w in kata_kunci_inti) or not kata_kunci_inti:
+            hasil_lengkap.append(g)
+
+    return hasil_lengkap[:5]
 
 
 # Fungsi integrasi Hermes CLI untuk analisis gambar dan verifikasi fakta
@@ -264,7 +308,7 @@ async def tanya_hermes(prompt: str, image_path: Optional[str] = None) -> str:
             detail=f"Hermes CLI tidak ditemukan di {HERMES_BIN}. Jalankan endpoint ini di VPS.",
         )
 
-    cmd = [HERMES_BIN, "chat", "-Q", "--oneshot", "--accept-hooks", "--source", "tool", "-q", prompt]
+    cmd = [HERMES_BIN, "chat", "-Q", "--oneshot", "--ignore-rules", "--accept-hooks", "--source", "tool", "-q", prompt]
     if image_path:
         cmd.extend(["--image", image_path])
 
@@ -283,6 +327,9 @@ async def tanya_hermes(prompt: str, image_path: Optional[str] = None) -> str:
 
 
 async def ekstrak_klaim_dan_keyword(teks: Optional[str], image_path: Optional[str]) -> dict:
+    if teks and not image_path:
+        bersih = teks.strip()
+        return {"klaim": bersih, "keyword": normalisasi_keyword(bersih)}
     prompt = (
         "Analisis teks atau gambar berita/pesan ini. Perbaiki salah ketik (typo) ejaan bahasa Indonesia pada keyword "
         "(contoh: 'ijasah' menjadi 'ijazah'), dan hapus kata sapaan seperti 'pak/bu' pada keyword pencarian.\n"
@@ -356,6 +403,12 @@ async def cek_hoaks(
                 raw_bytes = await gambar.read()
                 tmp_img_path = await asyncio.to_thread(simpan_gambar_terkompresi, raw_bytes)
 
+            cache_key = teks.strip().lower() if (teks and not tmp_img_path) else None
+            if cache_key and hasattr(app.state, "cache_hoaks"):
+                cached = app.state.cache_hoaks.get(cache_key)
+                if cached and (time.time() - cached["ts"] < 3600):
+                    return cached["data"]
+
             ekstraksi = await ekstrak_klaim_dan_keyword(teks, tmp_img_path)
             keyword = ekstraksi.get("keyword", teks or "")
             klaim = ekstraksi.get("klaim", teks or "")
@@ -363,7 +416,7 @@ async def cek_hoaks(
             artikel = await cek_klaim_web(keyword)
             hasil = await verifikasi_fakta(klaim, artikel)
 
-            return {
+            respons_final = {
                 "klaim": klaim,
                 "keyword": keyword,
                 "status": hasil.get("status", "BELUM TERVERIFIKASI"),
@@ -372,6 +425,11 @@ async def cek_hoaks(
                     {"judul": a["judul"], "url": a["url"]} for a in artikel
                 ],
             }
+            if cache_key:
+                if not hasattr(app.state, "cache_hoaks"):
+                    app.state.cache_hoaks = {}
+                app.state.cache_hoaks[cache_key] = {"ts": time.time(), "data": respons_final}
+            return respons_final
         finally:
             if tmp_img_path and os.path.exists(tmp_img_path):
                 os.remove(tmp_img_path)
